@@ -24,11 +24,11 @@ docker compose up --build -d
 ```
 
 Then open:
-- On your Windows laptop: `http://localhost:3000`
-- On your iPad (same Wi-Fi): `http://<your-laptop-lan-ip>:3000` (e.g. `http://192.168.1.34:3000`)
-- Or over Tailscale: `http://<your-tailscale-ip>:3000`
+- On your Windows laptop: `http://localhost:3433`
+- On your iPad (same Wi-Fi): `http://<your-laptop-lan-ip>:3433` (e.g. `http://192.168.1.34:3433`)
+- Or over Tailscale: `http://<your-tailscale-ip>:3433`
 
-> If your iPad can't reach port `3000`, allow inbound TCP port `3000` in Windows Defender Firewall (Private network).
+> If your iPad can't reach port `3433`, allow inbound TCP port `3433` in Windows Defender Firewall (Private network).
 
 To stop:
 

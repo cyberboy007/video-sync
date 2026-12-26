@@ -19,7 +19,7 @@ import {
 } from './roomStore.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const PORT = Number(process.env.PORT) || 3000;
+const PORT = Number(process.env.PORT) || 3433;
 const HOST = process.env.HOST || '0.0.0.0';
 const STATIC_DIR = path.resolve(
   process.env.STATIC_DIR || path.join(__dirname, '..', 'client', 'dist')
