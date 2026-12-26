@@ -1,0 +1,14 @@
+{
+  "name": "videosync-server",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "start": "node --disable-warning=ExperimentalWarning index.js",
+    "dev": "node --disable-warning=ExperimentalWarning --watch index.js"
+  },
+  "dependencies": {
+    "videosync": "file:..",
+    "ws": "^8.18.1"
+  }
+}

@@ -1,0 +1,18 @@
+services:
+  videosync:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: videosync
+    ports:
+      - "3000:3000"
+    environment:
+      - NODE_ENV=production
+      - PORT=3000
+      - DB_PATH=/data/videosync.db
+    volumes:
+      - videosync_data:/data
+    restart: unless-stopped
+
+volumes:
+  videosync_data:
