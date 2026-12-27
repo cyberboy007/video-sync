@@ -1,11 +1,13 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
+import { getDeviceFingerprint } from '../lib/fingerprint';
 import { NtpClock } from '../lib/ntp';
-import type {
-  ConnectionStatus,
-  NtpSnapshot,
-  PeerInfo,
-  ReactionItem,
-  RoomState,
+import {
+  DEFAULT_MAX_ROOM_PEERS,
+  type ConnectionStatus,
+  type NtpSnapshot,
+  type PeerInfo,
+  type ReactionItem,
+  type RoomState,
 } from '../types';
 
 export interface RoomSocketEvent {
@@ -23,6 +25,7 @@ interface UseRoomSocketOptions {
   deviceLabel: string;
   onRoomMissing?: () => void;
   onRoomDeleted?: () => void;
+  onRoomFull?: (maxPeers: number) => void;
 }
 
 interface PendingStatus {
@@ -42,10 +45,12 @@ export function useRoomSocket({
   deviceLabel,
   onRoomMissing,
   onRoomDeleted,
+  onRoomFull,
 }: UseRoomSocketOptions) {
   const [connectionStatus, setConnectionStatus] = useState<ConnectionStatus>('connecting');
   const [roomState, setRoomState] = useState<RoomState | null>(null);
   const [peers, setPeers] = useState<PeerInfo[]>([]);
+  const [maxPeers, setMaxPeers] = useState<number>(DEFAULT_MAX_ROOM_PEERS);
   const [selfId, setSelfId] = useState<string | null>(null);
   const [recentReactions, setRecentReactions] = useState<ReactionItem[]>([]);
   const [latestNotice, setLatestNotice] = useState<{ id: number; text: string } | null>(null);
@@ -76,11 +81,13 @@ export function useRoomSocket({
   const deviceRef = useRef(deviceLabel);
   const missingCbRef = useRef(onRoomMissing);
   const deletedCbRef = useRef(onRoomDeleted);
+  const fullCbRef = useRef(onRoomFull);
 
   nameRef.current = displayName;
   deviceRef.current = deviceLabel;
   missingCbRef.current = onRoomMissing;
   deletedCbRef.current = onRoomDeleted;
+  fullCbRef.current = onRoomFull;
 
   const sendRaw = useCallback((payload: Record<string, unknown>) => {
     const ws = wsRef.current;
@@ -146,22 +153,26 @@ export function useRoomSocket({
         retryCountRef.current = 0;
         setConnectionStatus('connected');
         triggerNtpBurst(8);
-        ws.send(
-          JSON.stringify({
-            type: 'room:join',
-            code: roomCode,
-            name: nameRef.current,
-            device: deviceRef.current,
-          })
-        );
-        if (Object.keys(pendingStatusRef.current).length > 0) {
+        void getDeviceFingerprint().then((deviceId) => {
+          if (ws.readyState !== WebSocket.OPEN) return;
           ws.send(
             JSON.stringify({
-              type: 'peer:status',
-              ...pendingStatusRef.current,
+              type: 'room:join',
+              code: roomCode,
+              name: nameRef.current,
+              device: deviceRef.current,
+              deviceId,
             })
           );
-        }
+          if (Object.keys(pendingStatusRef.current).length > 0) {
+            ws.send(
+              JSON.stringify({
+                type: 'peer:status',
+                ...pendingStatusRef.current,
+              })
+            );
+          }
+        });
       });
 
       ws.addEventListener('message', (event) => {
@@ -191,6 +202,7 @@ export function useRoomSocket({
             latestSeqRef.current = state.seq;
             setSelfId(msg.selfId);
             setRoomState(state);
+            setMaxPeers(Number(msg.maxPeers) || state.maxPeers || DEFAULT_MAX_ROOM_PEERS);
             setPeers(Array.isArray(msg.peers) ? msg.peers : []);
             setRecentReactions(Array.isArray(msg.reactions) ? msg.reactions : []);
             break;
@@ -249,6 +261,19 @@ export function useRoomSocket({
           case 'room:deleted': {
             shouldReconnectRef.current = false;
             deletedCbRef.current?.();
+            break;
+          }
+
+          case 'room:full': {
+            shouldReconnectRef.current = false;
+            fullCbRef.current?.(Number(msg.maxPeers) || DEFAULT_MAX_ROOM_PEERS);
+            break;
+          }
+
+          case 'rate_limited': {
+            if (typeof msg.message === 'string') {
+              pushNotice(msg.message);
+            }
             break;
           }
 
@@ -367,6 +392,7 @@ export function useRoomSocket({
     connectionStatus,
     roomState,
     peers,
+    maxPeers,
     selfId,
     recentReactions,
     latestNotice,

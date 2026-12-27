@@ -43,6 +43,7 @@ export function RoomView({
     connectionStatus,
     roomState,
     peers,
+    maxPeers,
     selfId,
     recentReactions,
     latestNotice,
@@ -63,6 +64,8 @@ export function RoomView({
     deviceLabel,
     onRoomMissing: () => onLeave(`Room "${roomCode}" was not found.`),
     onRoomDeleted: () => onLeave(`Room "${roomCode}" was deleted.`),
+    onRoomFull: (cap) =>
+      onLeave(`Room "${roomCode}" is full (maximum ${cap} viewers per room).`),
   });
 
   // Cleanup object URL on unmount
@@ -110,15 +113,28 @@ export function RoomView({
     return () => window.clearTimeout(timer);
   }, [lastReactionEvent]);
 
-  // Periodically report RTT & drift to other peers so both can see sync quality
+  // Periodically report RTT & drift only when values change meaningfully (light on bandwidth/CPU).
+  const lastReportedRef = useRef<{ rtt: number | null; drift: number | null }>({
+    rtt: null,
+    drift: null,
+  });
   useEffect(() => {
     if (connectionStatus !== 'connected' || !ntp.synced) return;
     const id = window.setInterval(() => {
+      const nextRtt = Math.round(ntp.rttMs);
+      const nextDrift = driftMs === null ? null : Math.round(driftMs);
+      const prev = lastReportedRef.current;
+      const rttChanged = prev.rtt === null || Math.abs(nextRtt - prev.rtt) >= 5;
+      const driftChanged =
+        nextDrift !== prev.drift &&
+        (prev.drift === null || nextDrift === null || Math.abs(nextDrift - prev.drift) >= 15);
+      if (!rttChanged && !driftChanged) return;
+      lastReportedRef.current = { rtt: nextRtt, drift: nextDrift };
       reportPeerStatus({
-        rttMs: ntp.rttMs,
-        driftMs: driftMs ?? undefined,
+        rttMs: nextRtt,
+        driftMs: nextDrift ?? undefined,
       });
-    }, 2500);
+    }, 4000);
     return () => window.clearInterval(id);
   }, [connectionStatus, ntp.synced, ntp.rttMs, driftMs, reportPeerStatus]);
 
@@ -390,7 +406,7 @@ export function RoomView({
               <span className="room-code-tag mono">{roomCode}</span>
             </div>
             <div className="room-subtitle">
-              {peers.length} {peers.length === 1 ? 'device' : 'devices'} connected
+              {peers.length} / {maxPeers} viewers connected
               {videoSizeLabel ? ` · ${videoSizeLabel}` : ''}
             </div>
           </div>
@@ -460,7 +476,9 @@ export function RoomView({
           <section className="side-card">
             <div className="side-card-head">
               <h3>In This Room</h3>
-              <span className="pill-count">{peers.length}</span>
+              <span className="pill-count">
+                {peers.length} / {maxPeers}
+              </span>
             </div>
             <div className="peer-list">
               {peers.length === 0 ? (
@@ -517,6 +535,7 @@ export function RoomView({
                 value={displayName}
                 onChange={(e) => onDisplayNameChange(e.target.value)}
               />
+              <span className="muted-xs">Max {maxPeers} viewers per room · No sign-up</span>
             </div>
           </section>
 

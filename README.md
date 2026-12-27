@@ -38,11 +38,16 @@ docker compose down
 
 SQLite data is persisted in the `videosync_data` Docker volume.
 
-## Automatic Cleanup
+## Limits, Security & Automatic Cleanup
 
-Old data is automatically pruned on startup and every 10 minutes (skipping any room with active peers connected):
-- **Rooms**: deleted if inactive/unused for **2 days** (`ROOM_TTL_HOURS=48`). Joining, playing, pausing, seeking, changing speed, updating video info, or reacting refreshes the room's activity timestamp.
-- **Reactions**: deleted after **2 hours** (`REACTION_TTL_HOURS=2`).
+- **No sign-up required**: Open the site, create a room, and share the link.
+- **Max 4 viewers per room** (`MAX_ROOM_PEERS=4`): enforced server-side on WebSocket join; a reconnecting device with the same fingerprint reclaims its own slot.
+- **Device fingerprinting & IP rate limiting** (in-memory, hashed keys, behind proxy support via `TRUST_PROXY=true`):
+  - HTTP API: `120 req/min` per IP (`POST /api/rooms`: `12 / 10 min` per IP & `6 / 10 min` per device; `GET /api/rooms/:code`: `40 / min`; `DELETE`: `20 / 10 min`).
+  - WebSockets: max `16` concurrent sockets per IP (`MAX_WS_PER_IP=16`), `30` new connections/min per IP, plus per-message rate limits for controls, NTP pings, status, and reactions.
+- **Automatic cleanup** runs on startup and every 10 minutes (skipping any room with active peers connected):
+  - **Rooms**: deleted if inactive/unused for **2 days** (`ROOM_TTL_HOURS=48`). Joining, playing, pausing, seeking, changing speed, updating video info, or reacting refreshes the room's activity timestamp.
+  - **Reactions**: deleted after **2 hours** (`REACTION_TTL_HOURS=2`).
 
 ## Run Locally (Without Docker)
 

@@ -17,19 +17,32 @@ import {
   sanitizeVideoUrl,
   serverNowMs,
 } from './roomStore.js';
+import {
+  createRateLimiter,
+  createSocketRateChecker,
+  getClientIp,
+  hashKey,
+  sanitizeFingerprint,
+} from './rateLimiter.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PORT = Number(process.env.PORT) || 3433;
 const HOST = process.env.HOST || '0.0.0.0';
+const MAX_ROOM_PEERS = Math.max(2, Math.min(20, Number(process.env.MAX_ROOM_PEERS) || 4));
+const MAX_WS_PER_IP = Math.max(4, Number(process.env.MAX_WS_PER_IP) || 16);
+const TRUST_PROXY = process.env.TRUST_PROXY !== 'false';
 const STATIC_DIR = path.resolve(
   process.env.STATIC_DIR || path.join(__dirname, '..', 'client', 'dist')
 );
 
 const { db, path: dbPath } = openDatabase();
 const store = createRoomStore(db);
+const rateLimiter = createRateLimiter();
 
 // Map<roomCode, Map<clientId, ClientEntry>>
 const activeRooms = new Map();
+// Map<ipHash, number>
+const activeWsByIp = new Map();
 
 const MIME_TYPES = {
   '.html': 'text/html; charset=utf-8',
@@ -48,14 +61,33 @@ const MIME_TYPES = {
   '.webmanifest': 'application/manifest+json',
 };
 
-function sendJson(res, status, data) {
+function sendJson(res, status, data, extraHeaders = {}) {
   const payload = JSON.stringify(data);
   res.writeHead(status, {
     'Content-Type': 'application/json; charset=utf-8',
     'Content-Length': Buffer.byteLength(payload),
     'Cache-Control': 'no-store',
+    ...extraHeaders,
   });
   res.end(payload);
+}
+
+function sendRateLimited(res, retryAfterSec, message = 'Too many requests. Please slow down and try again.') {
+  sendJson(
+    res,
+    429,
+    { error: message, retryAfterSec },
+    { 'Retry-After': String(retryAfterSec) }
+  );
+}
+
+function checkHttpLimit(res, key, max, windowMs, message) {
+  const result = rateLimiter.consume(key, max, windowMs);
+  if (!result.allowed) {
+    sendRateLimited(res, result.retryAfterSec, message);
+    return false;
+  }
+  return true;
 }
 
 function readJsonBody(req, maxBytes = 16 * 1024) {
@@ -120,11 +152,13 @@ function broadcastRoom(code, payload, excludeId = null) {
 
 function serializeRoomForClient(room) {
   const now = serverNowMs();
+  const peerCount = activeRooms.get(room.code)?.size ?? 0;
   return {
     ...room,
     serverNow: now,
     currentTime: computeTargetMediaTime(room, now),
-    peerCount: activeRooms.get(room.code)?.size ?? 0,
+    peerCount,
+    maxPeers: MAX_ROOM_PEERS,
   };
 }
 
@@ -212,10 +246,31 @@ const server = http.createServer(async (req, res) => {
       });
     }
 
+    const clientIp = getClientIp(req, TRUST_PROXY);
+    const ipHash = hashKey(clientIp);
+    const fpHash = sanitizeFingerprint(req.headers['x-device-id']);
+
+    if (pathname.startsWith('/api/')) {
+      if (
+        !checkHttpLimit(
+          res,
+          `http:${ipHash}`,
+          120,
+          60 * 1000,
+          'Too many requests from your network. Please wait a moment.'
+        )
+      ) {
+        return;
+      }
+    }
+
     if (pathname === '/api/config' && req.method === 'GET') {
       return sendJson(res, 200, {
         emojis: ALLOWED_EMOJIS,
         playbackRates: ALLOWED_RATES,
+        maxRoomPeers: MAX_ROOM_PEERS,
+        roomTtlHours: ROOM_TTL_HOURS,
+        reactionTtlHours: REACTION_TTL_HOURS,
       });
     }
 
@@ -226,10 +281,34 @@ const server = http.createServer(async (req, res) => {
 
     if (pathname === '/api/rooms' && req.method === 'GET') {
       const rooms = store.listRooms().map(serializeRoomForClient);
-      return sendJson(res, 200, { rooms });
+      return sendJson(res, 200, { rooms, maxRoomPeers: MAX_ROOM_PEERS });
     }
 
     if (pathname === '/api/rooms' && req.method === 'POST') {
+      if (
+        fpHash &&
+        !checkHttpLimit(
+          res,
+          `create:fp:${fpHash}`,
+          6,
+          10 * 60 * 1000,
+          'You have created several rooms recently. Please reuse an existing room or wait a few minutes.'
+        )
+      ) {
+        return;
+      }
+      if (
+        !checkHttpLimit(
+          res,
+          `create:ip:${ipHash}`,
+          12,
+          10 * 60 * 1000,
+          'Room creation limit reached for your network. Try again in a few minutes.'
+        )
+      ) {
+        return;
+      }
+
       let body;
       try {
         body = await readJsonBody(req);
@@ -252,16 +331,41 @@ const server = http.createServer(async (req, res) => {
       }
 
       if (req.method === 'GET') {
+        if (
+          !checkHttpLimit(
+            res,
+            `lookup:ip:${ipHash}`,
+            40,
+            60 * 1000,
+            'Too many room lookup attempts. Please wait a minute.'
+          )
+        ) {
+          return;
+        }
         const room = store.getRoom(code);
         if (!room) return sendJson(res, 404, { error: 'Room not found' });
+        const peers = getRoomPeers(code);
         return sendJson(res, 200, {
           room: serializeRoomForClient(room),
-          peers: getRoomPeers(code),
+          peers,
           reactions: store.getRecentReactions(code),
+          isFull: peers.length >= MAX_ROOM_PEERS,
+          maxRoomPeers: MAX_ROOM_PEERS,
         });
       }
 
       if (req.method === 'DELETE') {
+        if (
+          !checkHttpLimit(
+            res,
+            `delete:ip:${ipHash}`,
+            20,
+            10 * 60 * 1000,
+            'Too many delete requests. Please wait a few minutes.'
+          )
+        ) {
+          return;
+        }
         const deleted = store.deleteRoom(code);
         if (!deleted) return sendJson(res, 404, { error: 'Room not found' });
 
@@ -330,9 +434,40 @@ function removeClientFromRoom(client) {
 }
 
 wss.on('connection', (ws, req) => {
+  const clientIp = getClientIp(req, TRUST_PROXY);
+  const ipHash = hashKey(clientIp);
+
+  // Enforce per-IP WebSocket connection rate & concurrency limits.
+  const connRate = rateLimiter.consume(`wsconn:ip:${ipHash}`, 30, 60 * 1000);
+  if (!connRate.allowed) {
+    sendWs(ws, {
+      type: 'rate_limited',
+      message: 'Too many connection attempts. Please wait a moment and retry.',
+      retryAfterSec: connRate.retryAfterSec,
+    });
+    ws.close(4029, 'Rate limited');
+    return;
+  }
+
+  const currentConns = activeWsByIp.get(ipHash) || 0;
+  if (currentConns >= MAX_WS_PER_IP) {
+    sendWs(ws, {
+      type: 'rate_limited',
+      message: 'Too many active connections from your network.',
+      retryAfterSec: 15,
+    });
+    ws.close(4029, 'Too many connections');
+    return;
+  }
+  activeWsByIp.set(ipHash, currentConns + 1);
+
+  const allowMsg = createSocketRateChecker();
+
   const client = {
     id: crypto.randomUUID().slice(0, 8),
     ws,
+    ipHash,
+    deviceHash: null,
     roomCode: null,
     name: 'Guest',
     device: detectDeviceLabel(req.headers['user-agent']),
@@ -343,7 +478,15 @@ wss.on('connection', (ws, req) => {
     buffering: false,
     rttMs: null,
     driftMs: null,
-    reactionTimestamps: [],
+  };
+
+  let wsReleased = false;
+  const releaseWsCount = () => {
+    if (wsReleased) return;
+    wsReleased = true;
+    const next = (activeWsByIp.get(ipHash) || 1) - 1;
+    if (next <= 0) activeWsByIp.delete(ipHash);
+    else activeWsByIp.set(ipHash, next);
   };
 
   ws.isAlive = true;
@@ -366,6 +509,7 @@ wss.on('connection', (ws, req) => {
 
     // 1. NTP four-timestamp sync (can happen before or after joining a room)
     if (msg.type === 'ntp:req') {
+      if (!allowMsg('ntp', 30, 10_000)) return;
       const t0 = Number(msg.t0);
       if (!Number.isFinite(t0)) return;
       return sendWs(ws, {
@@ -377,8 +521,23 @@ wss.on('connection', (ws, req) => {
       });
     }
 
-    // 2. Join a room
+    // 2. Join a room (enforces max MAX_ROOM_PEERS + per-IP/fingerprint limits)
     if (msg.type === 'room:join') {
+      if (!allowMsg('join', 10, 60_000)) {
+        return sendWs(ws, {
+          type: 'rate_limited',
+          message: 'Too many join attempts. Please wait a moment.',
+        });
+      }
+      const joinIpLimit = rateLimiter.consume(`wsjoin:ip:${ipHash}`, 30, 60 * 1000);
+      if (!joinIpLimit.allowed) {
+        return sendWs(ws, {
+          type: 'rate_limited',
+          message: 'Too many join attempts from your network. Please wait a moment.',
+          retryAfterSec: joinIpLimit.retryAfterSec,
+        });
+      }
+
       const code = normalizeRoomCode(msg.code);
       if (!code) {
         return sendWs(ws, { type: 'error', message: 'Invalid room code' });
@@ -386,6 +545,52 @@ wss.on('connection', (ws, req) => {
       const room = store.getRoom(code);
       if (!room) {
         return sendWs(ws, { type: 'room:missing', code });
+      }
+
+      const fpHash = sanitizeFingerprint(msg.deviceId);
+      if (fpHash) {
+        const joinFpLimit = rateLimiter.consume(`wsjoin:fp:${fpHash}`, 20, 60 * 1000);
+        if (!joinFpLimit.allowed) {
+          return sendWs(ws, {
+            type: 'rate_limited',
+            message: 'Too many join attempts from this device. Please wait a moment.',
+            retryAfterSec: joinFpLimit.retryAfterSec,
+          });
+        }
+        client.deviceHash = fpHash;
+      }
+
+      let bucket = activeRooms.get(code);
+      if (!bucket) {
+        bucket = new Map();
+        activeRooms.set(code, bucket);
+      }
+
+      const alreadyInRoom = bucket.has(client.id);
+      if (!alreadyInRoom && bucket.size >= MAX_ROOM_PEERS) {
+        // Allow the exact same device profile to reclaim its stale tab slot when reconnecting.
+        let replacedId = null;
+        if (fpHash) {
+          for (const [existingId, existing] of bucket.entries()) {
+            if (existing.deviceHash === fpHash) {
+              replacedId = existingId;
+              try {
+                existing.ws.close(4009, 'Replaced by newer tab');
+              } catch {
+                // noop
+              }
+              bucket.delete(existingId);
+              break;
+            }
+          }
+        }
+        if (!replacedId) {
+          return sendWs(ws, {
+            type: 'room:full',
+            code,
+            maxPeers: MAX_ROOM_PEERS,
+          });
+        }
       }
 
       if (client.roomCode && client.roomCode !== code) {
@@ -399,12 +604,7 @@ wss.on('connection', (ws, req) => {
         if (cleanDevice) client.device = cleanDevice;
       }
 
-      let bucket = activeRooms.get(code);
-      if (!bucket) {
-        bucket = new Map();
-        activeRooms.set(code, bucket);
-      }
-      const isNewJoin = !bucket.has(client.id);
+      const isNewJoin = !alreadyInRoom;
       bucket.set(client.id, client);
       store.touchRoom(code);
 
@@ -414,6 +614,7 @@ wss.on('connection', (ws, req) => {
         state: serializeRoomForClient(room),
         peers: getRoomPeers(code),
         reactions: store.getRecentReactions(code),
+        maxPeers: MAX_ROOM_PEERS,
       });
 
       broadcastPeers(code);
@@ -435,6 +636,7 @@ wss.on('connection', (ws, req) => {
 
     switch (msg.type) {
       case 'player:play': {
+        if (!allowMsg('ctrl', 20, 5_000)) return;
         const next = store.setPlaying(code, msg.mediaTime);
         if (!next) return sendWs(ws, { type: 'room:missing', code });
         broadcastRoomState(code, client.name, 'play');
@@ -442,6 +644,7 @@ wss.on('connection', (ws, req) => {
       }
 
       case 'player:pause': {
+        if (!allowMsg('ctrl', 20, 5_000)) return;
         const next = store.setPaused(code, msg.mediaTime);
         if (!next) return sendWs(ws, { type: 'room:missing', code });
         broadcastRoomState(code, client.name, 'pause');
@@ -449,6 +652,7 @@ wss.on('connection', (ws, req) => {
       }
 
       case 'player:seek': {
+        if (!allowMsg('ctrl', 20, 5_000)) return;
         const next = store.seekTo(code, msg.mediaTime);
         if (!next) return sendWs(ws, { type: 'room:missing', code });
         broadcastRoomState(code, client.name, 'seek');
@@ -456,6 +660,7 @@ wss.on('connection', (ws, req) => {
       }
 
       case 'player:rate': {
+        if (!allowMsg('ctrl', 12, 5_000)) return;
         const next = store.setRate(code, msg.rate);
         if (!next) return sendWs(ws, { type: 'room:missing', code });
         broadcastRoomState(code, client.name, 'rate');
@@ -463,6 +668,7 @@ wss.on('connection', (ws, req) => {
       }
 
       case 'room:media': {
+        if (!allowMsg('media', 10, 10_000)) return;
         const videoName =
           msg.videoName !== undefined ? sanitizeText(msg.videoName, 160) : undefined;
         const videoUrl =
@@ -481,6 +687,7 @@ wss.on('connection', (ws, req) => {
       }
 
       case 'room:request_state': {
+        if (!allowMsg('sync', 10, 10_000)) return;
         const room = store.getRoom(code);
         if (!room) return sendWs(ws, { type: 'room:missing', code });
         sendWs(ws, {
@@ -493,6 +700,7 @@ wss.on('connection', (ws, req) => {
       }
 
       case 'peer:status': {
+        if (!allowMsg('status', 15, 10_000)) return;
         if (typeof msg.name === 'string') {
           const cleanName = sanitizeText(msg.name, 32);
           if (cleanName) client.name = cleanName;
@@ -519,12 +727,12 @@ wss.on('connection', (ws, req) => {
       }
 
       case 'reaction': {
-        const now = Date.now();
-        client.reactionTimestamps = client.reactionTimestamps.filter(
-          (ts) => now - ts < 1000
-        );
-        if (client.reactionTimestamps.length >= 6) return;
-        client.reactionTimestamps.push(now);
+        if (!allowMsg('react_burst', 6, 1_000) || !allowMsg('react_min', 40, 60_000)) {
+          return;
+        }
+        if (!rateLimiter.consume(`react:ip:${ipHash}`, 90, 60 * 1000).allowed) {
+          return;
+        }
 
         const room = store.getRoom(code);
         if (!room) return sendWs(ws, { type: 'room:missing', code });
@@ -549,10 +757,12 @@ wss.on('connection', (ws, req) => {
   });
 
   ws.on('close', () => {
+    releaseWsCount();
     removeClientFromRoom(client);
   });
 
   ws.on('error', () => {
+    releaseWsCount();
     removeClientFromRoom(client);
   });
 });
@@ -595,13 +805,14 @@ server.listen(PORT, HOST, () => {
   console.log(`SQLite database: ${dbPath}`);
   console.log(`Static assets: ${STATIC_DIR}`);
   console.log(
-    `Retention: rooms=${ROOM_TTL_HOURS}h inactive, reactions=${REACTION_TTL_HOURS}h`
+    `Retention: rooms=${ROOM_TTL_HOURS}h inactive, reactions=${REACTION_TTL_HOURS}h | maxPeers=${MAX_ROOM_PEERS} | trustProxy=${TRUST_PROXY}`
   );
 });
 
 function shutdown() {
   clearInterval(heartbeatTimer);
   clearInterval(cleanupTimer);
+  rateLimiter.stop();
   wss.close(() => {
     server.close(() => {
       db.close();
