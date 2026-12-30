@@ -1,77 +1,22 @@
 import crypto from 'node:crypto';
-
-export const ALLOWED_EMOJIS = ['😂', '🔥', '❤️', '😮', '👏', '😭', '🎉', '🍿', '😘', '💋', '😏'];
-export const ALLOWED_RATES = [0.75, 1, 1.25, 1.5, 2];
-
-const CODE_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
-const ROOM_CODE_RE = /^[A-Z0-9]{4,10}$/;
-const MAX_REACTIONS_PER_ROOM = 40;
-const PLAY_SCHEDULE_LEAD_MS = 250;
-
-export const ROOM_TTL_HOURS = Math.max(
-  1,
-  Number(process.env.ROOM_TTL_HOURS) || 48
-);
-export const REACTION_TTL_HOURS = Math.max(
-  0.5,
-  Number(process.env.REACTION_TTL_HOURS) || 2
-);
-export const ROOM_TTL_MS = ROOM_TTL_HOURS * 60 * 60 * 1000;
-export const REACTION_TTL_MS = REACTION_TTL_HOURS * 60 * 60 * 1000;
-
-// High-resolution monotonic epoch clock so server NTP timestamps never jump backwards.
-const BOOT_EPOCH_MS = Date.now();
-const BOOT_HR_NS = process.hrtime.bigint();
-
-export function serverNowMs() {
-  const elapsedNs = process.hrtime.bigint() - BOOT_HR_NS;
-  return BOOT_EPOCH_MS + Number(elapsedNs) / 1e6;
-}
-
-export function normalizeRoomCode(raw) {
-  if (typeof raw !== 'string') return null;
-  const code = raw.trim().toUpperCase();
-  return ROOM_CODE_RE.test(code) ? code : null;
-}
-
-export function sanitizeText(raw, maxLen) {
-  if (typeof raw !== 'string') return '';
-  return raw.replace(/[\u0000-\u001F\u007F]/g, '').trim().slice(0, maxLen);
-}
-
-export function sanitizeVideoUrl(raw) {
-  if (typeof raw !== 'string') return '';
-  const trimmed = raw.trim();
-  if (!trimmed) return '';
-  try {
-    const parsed = new URL(trimmed);
-    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return '';
-    return parsed.toString().slice(0, 1024);
-  } catch {
-    return '';
-  }
-}
-
-export function clampMediaTime(value, duration) {
-  const num = Number(value);
-  if (!Number.isFinite(num) || num < 0) return 0;
-  if (Number.isFinite(duration) && duration > 0) {
-    return Math.min(num, duration);
-  }
-  return num;
-}
-
-export function computeTargetMediaTime(room, nowMs = serverNowMs()) {
-  if (!room.isPlaying) {
-    return room.anchorMediaTime;
-  }
-  const elapsedSec = Math.max(0, (nowMs - room.anchorServerTime) / 1000);
-  const projected = room.anchorMediaTime + elapsedSec * room.playbackRate;
-  if (Number.isFinite(room.videoDuration) && room.videoDuration > 0) {
-    return Math.min(projected, room.videoDuration);
-  }
-  return projected;
-}
+import { serverNowMs } from './clock.js';
+import {
+  ALLOWED_EMOJIS,
+  ALLOWED_RATES,
+  CODE_ALPHABET,
+  MAX_REACTIONS_PER_ROOM,
+  PLAY_SCHEDULE_LEAD_MS,
+  REACTION_TTL_MS,
+  ROOM_TTL_MS,
+  SEEK_PLAYING_LEAD_MS,
+} from './config.js';
+import {
+  clampMediaTime,
+  computeTargetMediaTime,
+  normalizeRoomCode,
+  sanitizeText,
+  sanitizeVideoUrl,
+} from './validators.js';
 
 function generateCode(length = 6) {
   let out = '';
@@ -104,9 +49,7 @@ export function createRoomStore(pool) {
   async function getRoom(code) {
     const normalized = normalizeRoomCode(code);
     if (!normalized) return null;
-    const { rows } = await pool.query('SELECT * FROM rooms WHERE code = $1', [
-      normalized,
-    ]);
+    const { rows } = await pool.query('SELECT * FROM rooms WHERE code = $1', [normalized]);
     return rowToRoom(rows[0]);
   }
 
@@ -148,9 +91,7 @@ export function createRoomStore(pool) {
   async function deleteRoom(code) {
     const normalized = normalizeRoomCode(code);
     if (!normalized) return false;
-    const result = await pool.query('DELETE FROM rooms WHERE code = $1', [
-      normalized,
-    ]);
+    const result = await pool.query('DELETE FROM rooms WHERE code = $1', [normalized]);
     return (result.rowCount ?? 0) > 0;
   }
 
@@ -163,6 +104,24 @@ export function createRoomStore(pool) {
     ]);
   }
 
+  async function updatePlayback(code, { isPlaying, mediaTime, anchorServerTime, playbackRate, updatedAt }) {
+    const { rows } = await pool.query(
+      `
+      UPDATE rooms
+      SET is_playing = $1,
+          anchor_media_time = $2,
+          anchor_server_time = $3,
+          playback_rate = $4,
+          seq = seq + 1,
+          updated_at = $5
+      WHERE code = $6
+      RETURNING *
+      `,
+      [isPlaying, mediaTime, anchorServerTime, playbackRate, updatedAt, code]
+    );
+    return rowToRoom(rows[0]);
+  }
+
   async function setPlaying(code, mediaTime) {
     const room = await getRoom(code);
     if (!room) return null;
@@ -171,23 +130,13 @@ export function createRoomStore(pool) {
       mediaTime !== undefined
         ? clampMediaTime(mediaTime, room.videoDuration)
         : computeTargetMediaTime(room, now);
-    const scheduledStart = now + PLAY_SCHEDULE_LEAD_MS;
-
-    const { rows } = await pool.query(
-      `
-      UPDATE rooms
-      SET is_playing = TRUE,
-          anchor_media_time = $1,
-          anchor_server_time = $2,
-          playback_rate = $3,
-          seq = seq + 1,
-          updated_at = $4
-      WHERE code = $5
-      RETURNING *
-      `,
-      [targetTime, scheduledStart, room.playbackRate, Math.round(now), room.code]
-    );
-    return rowToRoom(rows[0]);
+    return updatePlayback(room.code, {
+      isPlaying: true,
+      mediaTime: targetTime,
+      anchorServerTime: now + PLAY_SCHEDULE_LEAD_MS,
+      playbackRate: room.playbackRate,
+      updatedAt: Math.round(now),
+    });
   }
 
   async function setPaused(code, mediaTime) {
@@ -198,46 +147,26 @@ export function createRoomStore(pool) {
       mediaTime !== undefined
         ? clampMediaTime(mediaTime, room.videoDuration)
         : computeTargetMediaTime(room, now);
-
-    const { rows } = await pool.query(
-      `
-      UPDATE rooms
-      SET is_playing = FALSE,
-          anchor_media_time = $1,
-          anchor_server_time = $2,
-          playback_rate = $3,
-          seq = seq + 1,
-          updated_at = $4
-      WHERE code = $5
-      RETURNING *
-      `,
-      [targetTime, now, room.playbackRate, Math.round(now), room.code]
-    );
-    return rowToRoom(rows[0]);
+    return updatePlayback(room.code, {
+      isPlaying: false,
+      mediaTime: targetTime,
+      anchorServerTime: now,
+      playbackRate: room.playbackRate,
+      updatedAt: Math.round(now),
+    });
   }
 
   async function seekTo(code, mediaTime) {
     const room = await getRoom(code);
     if (!room) return null;
     const now = serverNowMs();
-    const targetTime = clampMediaTime(mediaTime, room.videoDuration);
-    const anchorTime = room.isPlaying ? now + 120 : now;
-
-    const { rows } = await pool.query(
-      `
-      UPDATE rooms
-      SET is_playing = $1,
-          anchor_media_time = $2,
-          anchor_server_time = $3,
-          playback_rate = $4,
-          seq = seq + 1,
-          updated_at = $5
-      WHERE code = $6
-      RETURNING *
-      `,
-      [room.isPlaying, targetTime, anchorTime, room.playbackRate, Math.round(now), room.code]
-    );
-    return rowToRoom(rows[0]);
+    return updatePlayback(room.code, {
+      isPlaying: room.isPlaying,
+      mediaTime: clampMediaTime(mediaTime, room.videoDuration),
+      anchorServerTime: room.isPlaying ? now + SEEK_PLAYING_LEAD_MS : now,
+      playbackRate: room.playbackRate,
+      updatedAt: Math.round(now),
+    });
   }
 
   async function setRate(code, rawRate) {
@@ -246,23 +175,13 @@ export function createRoomStore(pool) {
     const num = Number(rawRate);
     const rate = ALLOWED_RATES.includes(num) ? num : 1;
     const now = serverNowMs();
-    const currentMedia = computeTargetMediaTime(room, now);
-
-    const { rows } = await pool.query(
-      `
-      UPDATE rooms
-      SET is_playing = $1,
-          anchor_media_time = $2,
-          anchor_server_time = $3,
-          playback_rate = $4,
-          seq = seq + 1,
-          updated_at = $5
-      WHERE code = $6
-      RETURNING *
-      `,
-      [room.isPlaying, currentMedia, now, rate, Math.round(now), room.code]
-    );
-    return rowToRoom(rows[0]);
+    return updatePlayback(room.code, {
+      isPlaying: room.isPlaying,
+      mediaTime: computeTargetMediaTime(room, now),
+      anchorServerTime: now,
+      playbackRate: rate,
+      updatedAt: Math.round(now),
+    });
   }
 
   async function setMediaInfo(code, { videoName, videoUrl, videoDuration } = {}) {
@@ -322,7 +241,6 @@ export function createRoomStore(pool) {
       );
       inserted = rows[0];
     } catch (err) {
-      // Room deleted concurrently (foreign_key_violation)
       if (err?.code === '23503') return null;
       throw err;
     }
@@ -408,9 +326,7 @@ export function createRoomStore(pool) {
             'DELETE FROM rooms WHERE updated_at < $1 AND NOT (code = ANY($2::text[]))',
             [roomCutoff, activeList]
           )
-        : await pool.query('DELETE FROM rooms WHERE updated_at < $1', [
-            roomCutoff,
-          ]);
+        : await pool.query('DELETE FROM rooms WHERE updated_at < $1', [roomCutoff]);
 
     return {
       deletedRooms: roomRes.rowCount ?? 0,

@@ -1,4 +1,5 @@
 import pg from 'pg';
+import { PG_POOL_MAX } from './config.js';
 
 const { Pool } = pg;
 
@@ -37,9 +38,7 @@ export function maskConnectionUrl(connectionString) {
   }
 }
 
-export async function openDatabase(
-  connectionString = process.env.DATABASE_URL
-) {
+export async function openDatabase(connectionString = process.env.DATABASE_URL) {
   if (!connectionString || !connectionString.trim()) {
     throw new Error(
       'DATABASE_URL environment variable is required (e.g. postgres://user:pass@host:5432/videosync).'
@@ -47,11 +46,10 @@ export async function openDatabase(
   }
 
   const trimmed = connectionString.trim();
-  const ssl = resolveSslOption(trimmed);
   const pool = new Pool({
     connectionString: trimmed,
-    ssl,
-    max: Math.max(2, Number(process.env.PG_POOL_MAX) || 10),
+    ssl: resolveSslOption(trimmed),
+    max: PG_POOL_MAX,
     idleTimeoutMillis: 30_000,
     connectionTimeoutMillis: 10_000,
   });

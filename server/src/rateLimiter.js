@@ -8,9 +8,7 @@ const FINGERPRINT_RE = /^[a-f0-9]{16,64}$/i;
 export function normalizeIp(raw) {
   if (typeof raw !== 'string') return 'unknown';
   let ip = raw.trim();
-  if (ip.startsWith('::ffff:')) {
-    ip = ip.slice(7);
-  }
+  if (ip.startsWith('::ffff:')) ip = ip.slice(7);
   if (ip === '::1') return '127.0.0.1';
   return net.isIP(ip) ? ip : 'unknown';
 }
@@ -25,8 +23,7 @@ export function getClientIp(req, trustProxy = process.env.TRUST_PROXY !== 'false
 
     const xff = req.headers['x-forwarded-for'];
     if (typeof xff === 'string' && xff.trim()) {
-      const first = xff.split(',')[0];
-      const normalized = normalizeIp(first);
+      const normalized = normalizeIp(xff.split(',')[0]);
       if (normalized !== 'unknown') return normalized;
     }
 
@@ -40,6 +37,10 @@ export function getClientIp(req, trustProxy = process.env.TRUST_PROXY !== 'false
   return normalizeIp(req.socket?.remoteAddress || '');
 }
 
+export function hashKey(value) {
+  return crypto.createHash('sha256').update(String(value)).digest('hex').slice(0, 24);
+}
+
 export function sanitizeFingerprint(raw) {
   if (typeof raw !== 'string') return null;
   const clean = raw.trim().toLowerCase();
@@ -47,16 +48,11 @@ export function sanitizeFingerprint(raw) {
   return hashKey(clean);
 }
 
-export function hashKey(value) {
-  return crypto.createHash('sha256').update(String(value)).digest('hex').slice(0, 24);
-}
-
 /**
- * Lightweight in-memory fixed/sliding-window rate limiter keyed by IP and/or
- * hashed device fingerprint. Bounded in size and auto-pruned periodically.
+ * Lightweight in-memory sliding-window rate limiter keyed by IP and/or hashed
+ * device fingerprint. Bounded in size and auto-pruned periodically.
  */
 export function createRateLimiter() {
-  // Map<bucketKey, { count: number, resetAt: number }>
   const buckets = new Map();
 
   function consume(key, max, windowMs) {
@@ -67,7 +63,6 @@ export function createRateLimiter() {
       if (!entry && buckets.size >= MAX_BUCKETS) {
         prune(now);
         if (buckets.size >= MAX_BUCKETS) {
-          // Drop oldest inserted entry to keep memory strictly bounded.
           const firstKey = buckets.keys().next().value;
           if (firstKey !== undefined) buckets.delete(firstKey);
         }
@@ -99,9 +94,7 @@ export function createRateLimiter() {
 
   function prune(now = Date.now()) {
     for (const [key, entry] of buckets.entries()) {
-      if (entry.resetAt <= now) {
-        buckets.delete(key);
-      }
+      if (entry.resetAt <= now) buckets.delete(key);
     }
   }
 
@@ -117,7 +110,7 @@ export function createRateLimiter() {
 }
 
 /**
- * Simple per-socket token bucket limiter for WebSocket message types.
+ * Simple per-socket limiter for WebSocket message types.
  */
 export function createSocketRateChecker() {
   const buckets = new Map();

@@ -22,7 +22,8 @@ ENV NODE_ENV=production \
     STATIC_DIR=/app/client/dist
 
 COPY --from=server-deps /app/server/node_modules ./server/node_modules
-COPY server/package.json server/*.js ./server/
+COPY server/package.json server/index.js ./server/
+COPY server/src ./server/src
 COPY --from=client-builder /app/client/dist ./client/dist
 
 RUN chown -R node:node /app
