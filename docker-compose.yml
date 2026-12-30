@@ -1,4 +1,20 @@
 services:
+  postgres:
+    image: postgres:18-alpine
+    container_name: videosync-postgres
+    environment:
+      - POSTGRES_USER=${POSTGRES_USER:-videosync}
+      - POSTGRES_PASSWORD=${POSTGRES_PASSWORD:-videosync}
+      - POSTGRES_DB=${POSTGRES_DB:-videosync}
+    volumes:
+      - videosync_pgdata:/var/lib/postgresql
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-videosync} -d ${POSTGRES_DB:-videosync}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    restart: unless-stopped
+
   videosync:
     build:
       context: .
@@ -9,10 +25,15 @@ services:
     environment:
       - NODE_ENV=production
       - PORT=3433
-      - DB_PATH=/data/videosync.db
-    volumes:
-      - videosync_data:/data
+      - DATABASE_URL=postgres://${POSTGRES_USER:-videosync}:${POSTGRES_PASSWORD:-videosync}@postgres:5432/${POSTGRES_DB:-videosync}
+      - ROOM_TTL_HOURS=48
+      - REACTION_TTL_HOURS=2
+      - MAX_ROOM_PEERS=4
+      - TRUST_PROXY=true
+    depends_on:
+      postgres:
+        condition: service_healthy
     restart: unless-stopped
 
 volumes:
-  videosync_data:
+  videosync_pgdata:

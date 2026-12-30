@@ -2,7 +2,7 @@
   "name": "videosync",
   "version": "1.0.0",
   "private": true,
-  "description": "Lightweight NTP-synchronized watch party web app with SQLite and React",
+  "description": "Lightweight synchronized watch party web app with React, Node.js, and PostgreSQL",
   "scripts": {
     "install:all": "npm --prefix server install && npm --prefix client install",
     "build": "npm --prefix client run build",

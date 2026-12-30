@@ -35,8 +35,8 @@ const STATIC_DIR = path.resolve(
   process.env.STATIC_DIR || path.join(__dirname, '..', 'client', 'dist')
 );
 
-const { db, path: dbPath } = openDatabase();
-const store = createRoomStore(db);
+const { pool, target: dbTarget } = await openDatabase();
+const store = createRoomStore(pool);
 const rateLimiter = createRateLimiter();
 
 // Map<roomCode, Map<clientId, ClientEntry>>
@@ -162,8 +162,8 @@ function serializeRoomForClient(room) {
   };
 }
 
-function broadcastRoomState(code, actorName = null, action = null) {
-  const room = store.getRoom(code);
+async function broadcastRoomState(code, actorName = null, action = null) {
+  const room = await store.getRoom(code);
   if (!room) return;
   broadcastRoom(code, {
     type: 'room:state',
@@ -239,11 +239,22 @@ const server = http.createServer(async (req, res) => {
     const { pathname } = reqUrl;
 
     if (pathname === '/api/health' && req.method === 'GET') {
-      return sendJson(res, 200, {
-        ok: true,
-        serverNow: serverNowMs(),
-        activeRooms: activeRooms.size,
-      });
+      try {
+        await pool.query('SELECT 1');
+        return sendJson(res, 200, {
+          ok: true,
+          db: 'postgres',
+          serverNow: serverNowMs(),
+          activeRooms: activeRooms.size,
+        });
+      } catch (err) {
+        console.error('[Health check DB error]', err.message);
+        return sendJson(res, 503, {
+          ok: false,
+          db: 'unavailable',
+          error: 'Database unavailable',
+        });
+      }
     }
 
     const clientIp = getClientIp(req, TRUST_PROXY);
@@ -280,7 +291,7 @@ const server = http.createServer(async (req, res) => {
     }
 
     if (pathname === '/api/rooms' && req.method === 'GET') {
-      const rooms = store.listRooms().map(serializeRoomForClient);
+      const rooms = (await store.listRooms()).map(serializeRoomForClient);
       return sendJson(res, 200, { rooms, maxRoomPeers: MAX_ROOM_PEERS });
     }
 
@@ -315,7 +326,7 @@ const server = http.createServer(async (req, res) => {
       } catch (err) {
         return sendJson(res, 400, { error: err.message });
       }
-      const room = store.createRoom({
+      const room = await store.createRoom({
         name: body.name,
         videoName: body.videoName,
         videoUrl: body.videoUrl,
@@ -342,13 +353,13 @@ const server = http.createServer(async (req, res) => {
         ) {
           return;
         }
-        const room = store.getRoom(code);
+        const room = await store.getRoom(code);
         if (!room) return sendJson(res, 404, { error: 'Room not found' });
         const peers = getRoomPeers(code);
         return sendJson(res, 200, {
           room: serializeRoomForClient(room),
           peers,
-          reactions: store.getRecentReactions(code),
+          reactions: await store.getRecentReactions(code),
           isFull: peers.length >= MAX_ROOM_PEERS,
           maxRoomPeers: MAX_ROOM_PEERS,
         });
@@ -366,7 +377,7 @@ const server = http.createServer(async (req, res) => {
         ) {
           return;
         }
-        const deleted = store.deleteRoom(code);
+        const deleted = await store.deleteRoom(code);
         if (!deleted) return sendJson(res, 404, { error: 'Room not found' });
 
         const bucket = activeRooms.get(code);
@@ -495,7 +506,7 @@ wss.on('connection', (ws, req) => {
   });
 
   ws.on('message', (raw) => {
-    // Capture t1 as early as possible for accurate NTP offset estimation.
+    // Capture t1 synchronously before any async work for accurate NTP offset estimation.
     const t1 = serverNowMs();
 
     let msg;
@@ -507,7 +518,7 @@ wss.on('connection', (ws, req) => {
 
     if (!msg || typeof msg.type !== 'string') return;
 
-    // 1. NTP four-timestamp sync (can happen before or after joining a room)
+    // 1. NTP four-timestamp sync (handled synchronously with zero DB wait)
     if (msg.type === 'ntp:req') {
       if (!allowMsg('ntp', 30, 10_000)) return;
       const t0 = Number(msg.t0);
@@ -521,6 +532,13 @@ wss.on('connection', (ws, req) => {
       });
     }
 
+    void handleWsMessage(msg).catch((err) => {
+      console.error('[WS handler error]', err.message);
+      sendWs(ws, { type: 'error', message: 'Database error. Please try again.' });
+    });
+  });
+
+  async function handleWsMessage(msg) {
     // 2. Join a room (enforces max MAX_ROOM_PEERS + per-IP/fingerprint limits)
     if (msg.type === 'room:join') {
       if (!allowMsg('join', 10, 60_000)) {
@@ -542,7 +560,7 @@ wss.on('connection', (ws, req) => {
       if (!code) {
         return sendWs(ws, { type: 'error', message: 'Invalid room code' });
       }
-      const room = store.getRoom(code);
+      const room = await store.getRoom(code);
       if (!room) {
         return sendWs(ws, { type: 'room:missing', code });
       }
@@ -559,6 +577,8 @@ wss.on('connection', (ws, req) => {
         }
         client.deviceHash = fpHash;
       }
+
+      if (ws.readyState !== WebSocket.OPEN) return;
 
       let bucket = activeRooms.get(code);
       if (!bucket) {
@@ -606,14 +626,17 @@ wss.on('connection', (ws, req) => {
 
       const isNewJoin = !alreadyInRoom;
       bucket.set(client.id, client);
-      store.touchRoom(code);
+      await store.touchRoom(code);
+
+      const recentReactions = await store.getRecentReactions(code);
+      if (ws.readyState !== WebSocket.OPEN) return;
 
       sendWs(ws, {
         type: 'room:joined',
         selfId: client.id,
         state: serializeRoomForClient(room),
         peers: getRoomPeers(code),
-        reactions: store.getRecentReactions(code),
+        reactions: recentReactions,
         maxPeers: MAX_ROOM_PEERS,
       });
 
@@ -637,33 +660,33 @@ wss.on('connection', (ws, req) => {
     switch (msg.type) {
       case 'player:play': {
         if (!allowMsg('ctrl', 20, 5_000)) return;
-        const next = store.setPlaying(code, msg.mediaTime);
+        const next = await store.setPlaying(code, msg.mediaTime);
         if (!next) return sendWs(ws, { type: 'room:missing', code });
-        broadcastRoomState(code, client.name, 'play');
+        await broadcastRoomState(code, client.name, 'play');
         break;
       }
 
       case 'player:pause': {
         if (!allowMsg('ctrl', 20, 5_000)) return;
-        const next = store.setPaused(code, msg.mediaTime);
+        const next = await store.setPaused(code, msg.mediaTime);
         if (!next) return sendWs(ws, { type: 'room:missing', code });
-        broadcastRoomState(code, client.name, 'pause');
+        await broadcastRoomState(code, client.name, 'pause');
         break;
       }
 
       case 'player:seek': {
         if (!allowMsg('ctrl', 20, 5_000)) return;
-        const next = store.seekTo(code, msg.mediaTime);
+        const next = await store.seekTo(code, msg.mediaTime);
         if (!next) return sendWs(ws, { type: 'room:missing', code });
-        broadcastRoomState(code, client.name, 'seek');
+        await broadcastRoomState(code, client.name, 'seek');
         break;
       }
 
       case 'player:rate': {
         if (!allowMsg('ctrl', 12, 5_000)) return;
-        const next = store.setRate(code, msg.rate);
+        const next = await store.setRate(code, msg.rate);
         if (!next) return sendWs(ws, { type: 'room:missing', code });
-        broadcastRoomState(code, client.name, 'rate');
+        await broadcastRoomState(code, client.name, 'rate');
         break;
       }
 
@@ -680,15 +703,15 @@ wss.on('connection', (ws, req) => {
               ? Number(msg.videoDuration)
               : undefined;
 
-        const next = store.setMediaInfo(code, { videoName, videoUrl, videoDuration });
+        const next = await store.setMediaInfo(code, { videoName, videoUrl, videoDuration });
         if (!next) return sendWs(ws, { type: 'room:missing', code });
-        broadcastRoomState(code, client.name, 'media');
+        await broadcastRoomState(code, client.name, 'media');
         break;
       }
 
       case 'room:request_state': {
         if (!allowMsg('sync', 10, 10_000)) return;
-        const room = store.getRoom(code);
+        const room = await store.getRoom(code);
         if (!room) return sendWs(ws, { type: 'room:missing', code });
         sendWs(ws, {
           type: 'room:state',
@@ -734,13 +757,13 @@ wss.on('connection', (ws, req) => {
           return;
         }
 
-        const room = store.getRoom(code);
+        const room = await store.getRoom(code);
         if (!room) return sendWs(ws, { type: 'room:missing', code });
         const reactionTime = Number.isFinite(Number(msg.mediaTime))
           ? Number(msg.mediaTime)
           : computeTargetMediaTime(room);
 
-        const reaction = store.addReaction(
+        const reaction = await store.addReaction(
           code,
           client.name,
           String(msg.emoji || ''),
@@ -754,7 +777,7 @@ wss.on('connection', (ws, req) => {
       default:
         break;
     }
-  });
+  }
 
   ws.on('close', () => {
     releaseWsCount();
@@ -781,9 +804,9 @@ const heartbeatTimer = setInterval(() => {
 
 const CLEANUP_INTERVAL_MS = 10 * 60 * 1000;
 
-function runRetentionCleanup() {
+async function runRetentionCleanup() {
   try {
-    const { deletedRooms, deletedReactions } = store.pruneExpired(
+    const { deletedRooms, deletedReactions } = await store.pruneExpired(
       new Set(activeRooms.keys())
     );
     if (deletedRooms > 0 || deletedReactions > 0) {
@@ -796,13 +819,15 @@ function runRetentionCleanup() {
   }
 }
 
-runRetentionCleanup();
-const cleanupTimer = setInterval(runRetentionCleanup, CLEANUP_INTERVAL_MS);
+await runRetentionCleanup();
+const cleanupTimer = setInterval(() => {
+  void runRetentionCleanup();
+}, CLEANUP_INTERVAL_MS);
 cleanupTimer.unref();
 
 server.listen(PORT, HOST, () => {
   console.log(`VideoSync listening on http://${HOST}:${PORT}`);
-  console.log(`SQLite database: ${dbPath}`);
+  console.log(`PostgreSQL database: ${dbTarget}`);
   console.log(`Static assets: ${STATIC_DIR}`);
   console.log(
     `Retention: rooms=${ROOM_TTL_HOURS}h inactive, reactions=${REACTION_TTL_HOURS}h | maxPeers=${MAX_ROOM_PEERS} | trustProxy=${TRUST_PROXY}`
@@ -815,8 +840,7 @@ function shutdown() {
   rateLimiter.stop();
   wss.close(() => {
     server.close(() => {
-      db.close();
-      process.exit(0);
+      void pool.end().finally(() => process.exit(0));
     });
   });
   setTimeout(() => process.exit(0), 3000).unref();

@@ -100,79 +100,24 @@ function rowToRoom(row) {
   };
 }
 
-export function createRoomStore(db) {
-  const stmts = {
-    getRoom: db.prepare('SELECT * FROM rooms WHERE code = ?'),
-    listRooms: db.prepare('SELECT * FROM rooms ORDER BY updated_at DESC LIMIT 30'),
-    insertRoom: db.prepare(`
-      INSERT INTO rooms (
-        code, name, video_name, video_url, video_duration,
-        is_playing, anchor_media_time, anchor_server_time, playback_rate,
-        seq, created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, 0, 0, ?, 1.0, 1, ?, ?)
-    `),
-    updatePlayback: db.prepare(`
-      UPDATE rooms
-      SET is_playing = ?,
-          anchor_media_time = ?,
-          anchor_server_time = ?,
-          playback_rate = ?,
-          seq = seq + 1,
-          updated_at = ?
-      WHERE code = ?
-    `),
-    updateMedia: db.prepare(`
-      UPDATE rooms
-      SET video_name = ?,
-          video_url = ?,
-          video_duration = ?,
-          seq = seq + 1,
-          updated_at = ?
-      WHERE code = ?
-    `),
-    deleteRoom: db.prepare('DELETE FROM rooms WHERE code = ?'),
-    touchRoom: db.prepare('UPDATE rooms SET updated_at = ? WHERE code = ?'),
-    insertReaction: db.prepare(`
-      INSERT INTO reactions (room_code, sender_name, emoji, media_time, created_at)
-      VALUES (?, ?, ?, ?, ?)
-    `),
-    getRecentReactions: db.prepare(`
-      SELECT id, sender_name, emoji, media_time, created_at
-      FROM reactions
-      WHERE room_code = ?
-        AND created_at >= ?
-      ORDER BY id DESC
-      LIMIT 20
-    `),
-    pruneReactions: db.prepare(`
-      DELETE FROM reactions
-      WHERE room_code = ?
-        AND id NOT IN (
-          SELECT id FROM reactions
-          WHERE room_code = ?
-          ORDER BY id DESC
-          LIMIT ?
-        )
-    `),
-    deleteExpiredReactions: db.prepare(
-      'DELETE FROM reactions WHERE created_at < ?'
-    ),
-    findExpiredRooms: db.prepare(
-      'SELECT code FROM rooms WHERE updated_at < ?'
-    ),
-  };
-
-  function getRoom(code) {
+export function createRoomStore(pool) {
+  async function getRoom(code) {
     const normalized = normalizeRoomCode(code);
     if (!normalized) return null;
-    return rowToRoom(stmts.getRoom.get(normalized));
+    const { rows } = await pool.query('SELECT * FROM rooms WHERE code = $1', [
+      normalized,
+    ]);
+    return rowToRoom(rows[0]);
   }
 
-  function listRooms() {
-    return stmts.listRooms.all().map(rowToRoom);
+  async function listRooms() {
+    const { rows } = await pool.query(
+      'SELECT * FROM rooms ORDER BY updated_at DESC LIMIT 30'
+    );
+    return rows.map(rowToRoom);
   }
 
-  function createRoom({ name = '', videoName = '', videoUrl = '' } = {}) {
+  async function createRoom({ name = '', videoName = '', videoUrl = '' } = {}) {
     const now = serverNowMs();
     const epochNow = Math.round(now);
     const cleanName = sanitizeText(name, 60);
@@ -181,37 +126,45 @@ export function createRoomStore(db) {
 
     for (let attempt = 0; attempt < 10; attempt++) {
       const code = generateCode(6);
-      if (stmts.getRoom.get(code)) continue;
-      stmts.insertRoom.run(
-        code,
-        cleanName,
-        cleanVideoName,
-        cleanVideoUrl,
-        null,
-        now,
-        epochNow,
-        epochNow
+      const { rows } = await pool.query(
+        `
+        INSERT INTO rooms (
+          code, name, video_name, video_url, video_duration,
+          is_playing, anchor_media_time, anchor_server_time, playback_rate,
+          seq, created_at, updated_at
+        ) VALUES ($1, $2, $3, $4, NULL, FALSE, 0, $5, 1.0, 1, $6, $7)
+        ON CONFLICT (code) DO NOTHING
+        RETURNING *
+        `,
+        [code, cleanName, cleanVideoName, cleanVideoUrl, now, epochNow, epochNow]
       );
-      return getRoom(code);
+      if (rows[0]) {
+        return rowToRoom(rows[0]);
+      }
     }
     throw new Error('Could not generate a unique room code');
   }
 
-  function deleteRoom(code) {
+  async function deleteRoom(code) {
     const normalized = normalizeRoomCode(code);
     if (!normalized) return false;
-    const result = stmts.deleteRoom.run(normalized);
-    return result.changes > 0;
+    const result = await pool.query('DELETE FROM rooms WHERE code = $1', [
+      normalized,
+    ]);
+    return (result.rowCount ?? 0) > 0;
   }
 
-  function touchRoom(code) {
+  async function touchRoom(code) {
     const normalized = normalizeRoomCode(code);
     if (!normalized) return;
-    stmts.touchRoom.run(Math.round(serverNowMs()), normalized);
+    await pool.query('UPDATE rooms SET updated_at = $1 WHERE code = $2', [
+      Math.round(serverNowMs()),
+      normalized,
+    ]);
   }
 
-  function setPlaying(code, mediaTime) {
-    const room = getRoom(code);
+  async function setPlaying(code, mediaTime) {
+    const room = await getRoom(code);
     if (!room) return null;
     const now = serverNowMs();
     const targetTime =
@@ -220,19 +173,25 @@ export function createRoomStore(db) {
         : computeTargetMediaTime(room, now);
     const scheduledStart = now + PLAY_SCHEDULE_LEAD_MS;
 
-    stmts.updatePlayback.run(
-      1,
-      targetTime,
-      scheduledStart,
-      room.playbackRate,
-      Math.round(now),
-      room.code
+    const { rows } = await pool.query(
+      `
+      UPDATE rooms
+      SET is_playing = TRUE,
+          anchor_media_time = $1,
+          anchor_server_time = $2,
+          playback_rate = $3,
+          seq = seq + 1,
+          updated_at = $4
+      WHERE code = $5
+      RETURNING *
+      `,
+      [targetTime, scheduledStart, room.playbackRate, Math.round(now), room.code]
     );
-    return getRoom(room.code);
+    return rowToRoom(rows[0]);
   }
 
-  function setPaused(code, mediaTime) {
-    const room = getRoom(code);
+  async function setPaused(code, mediaTime) {
+    const room = await getRoom(code);
     if (!room) return null;
     const now = serverNowMs();
     const targetTime =
@@ -240,57 +199,74 @@ export function createRoomStore(db) {
         ? clampMediaTime(mediaTime, room.videoDuration)
         : computeTargetMediaTime(room, now);
 
-    stmts.updatePlayback.run(
-      0,
-      targetTime,
-      now,
-      room.playbackRate,
-      Math.round(now),
-      room.code
+    const { rows } = await pool.query(
+      `
+      UPDATE rooms
+      SET is_playing = FALSE,
+          anchor_media_time = $1,
+          anchor_server_time = $2,
+          playback_rate = $3,
+          seq = seq + 1,
+          updated_at = $4
+      WHERE code = $5
+      RETURNING *
+      `,
+      [targetTime, now, room.playbackRate, Math.round(now), room.code]
     );
-    return getRoom(room.code);
+    return rowToRoom(rows[0]);
   }
 
-  function seekTo(code, mediaTime) {
-    const room = getRoom(code);
+  async function seekTo(code, mediaTime) {
+    const room = await getRoom(code);
     if (!room) return null;
     const now = serverNowMs();
     const targetTime = clampMediaTime(mediaTime, room.videoDuration);
-    // Slight future anchor while playing so both devices jump together cleanly.
     const anchorTime = room.isPlaying ? now + 120 : now;
 
-    stmts.updatePlayback.run(
-      room.isPlaying ? 1 : 0,
-      targetTime,
-      anchorTime,
-      room.playbackRate,
-      Math.round(now),
-      room.code
+    const { rows } = await pool.query(
+      `
+      UPDATE rooms
+      SET is_playing = $1,
+          anchor_media_time = $2,
+          anchor_server_time = $3,
+          playback_rate = $4,
+          seq = seq + 1,
+          updated_at = $5
+      WHERE code = $6
+      RETURNING *
+      `,
+      [room.isPlaying, targetTime, anchorTime, room.playbackRate, Math.round(now), room.code]
     );
-    return getRoom(room.code);
+    return rowToRoom(rows[0]);
   }
 
-  function setRate(code, rawRate) {
-    const room = getRoom(code);
+  async function setRate(code, rawRate) {
+    const room = await getRoom(code);
     if (!room) return null;
     const num = Number(rawRate);
     const rate = ALLOWED_RATES.includes(num) ? num : 1;
     const now = serverNowMs();
     const currentMedia = computeTargetMediaTime(room, now);
 
-    stmts.updatePlayback.run(
-      room.isPlaying ? 1 : 0,
-      currentMedia,
-      now,
-      rate,
-      Math.round(now),
-      room.code
+    const { rows } = await pool.query(
+      `
+      UPDATE rooms
+      SET is_playing = $1,
+          anchor_media_time = $2,
+          anchor_server_time = $3,
+          playback_rate = $4,
+          seq = seq + 1,
+          updated_at = $5
+      WHERE code = $6
+      RETURNING *
+      `,
+      [room.isPlaying, currentMedia, now, rate, Math.round(now), room.code]
     );
-    return getRoom(room.code);
+    return rowToRoom(rows[0]);
   }
 
-  function setMediaInfo(code, { videoName, videoUrl, videoDuration } = {}) {
-    const room = getRoom(code);
+  async function setMediaInfo(code, { videoName, videoUrl, videoDuration } = {}) {
+    const room = await getRoom(code);
     if (!room) return null;
     const now = Math.round(serverNowMs());
     const nextName =
@@ -307,33 +283,70 @@ export function createRoomStore(db) {
       }
     }
 
-    stmts.updateMedia.run(nextName, nextUrl, nextDuration, now, room.code);
-    return getRoom(room.code);
+    const { rows } = await pool.query(
+      `
+      UPDATE rooms
+      SET video_name = $1,
+          video_url = $2,
+          video_duration = $3,
+          seq = seq + 1,
+          updated_at = $4
+      WHERE code = $5
+      RETURNING *
+      `,
+      [nextName, nextUrl, nextDuration, now, room.code]
+    );
+    return rowToRoom(rows[0]);
   }
 
-  function addReaction(code, senderName, emoji, mediaTime) {
+  async function addReaction(code, senderName, emoji, mediaTime) {
     const normalized = normalizeRoomCode(code);
     if (!normalized) return null;
     if (!ALLOWED_EMOJIS.includes(emoji)) return null;
-    const room = getRoom(normalized);
+    const room = await getRoom(normalized);
     if (!room) return null;
 
     const cleanSender = sanitizeText(senderName, 32) || 'Guest';
     const createdAt = Math.round(serverNowMs());
     const safeMediaTime = clampMediaTime(mediaTime, room.videoDuration);
 
-    const res = stmts.insertReaction.run(
-      normalized,
-      cleanSender,
-      emoji,
-      safeMediaTime,
-      createdAt
+    let inserted;
+    try {
+      const { rows } = await pool.query(
+        `
+        INSERT INTO reactions (room_code, sender_name, emoji, media_time, created_at)
+        VALUES ($1, $2, $3, $4, $5)
+        RETURNING id
+        `,
+        [normalized, cleanSender, emoji, safeMediaTime, createdAt]
+      );
+      inserted = rows[0];
+    } catch (err) {
+      // Room deleted concurrently (foreign_key_violation)
+      if (err?.code === '23503') return null;
+      throw err;
+    }
+
+    await pool.query(
+      `
+      DELETE FROM reactions
+      WHERE room_code = $1
+        AND id NOT IN (
+          SELECT id FROM reactions
+          WHERE room_code = $1
+          ORDER BY id DESC
+          LIMIT $2
+        )
+      `,
+      [normalized, MAX_REACTIONS_PER_ROOM]
     );
-    stmts.pruneReactions.run(normalized, normalized, MAX_REACTIONS_PER_ROOM);
-    stmts.touchRoom.run(createdAt, normalized);
+    await pool.query('UPDATE rooms SET updated_at = $1 WHERE code = $2', [
+      createdAt,
+      normalized,
+    ]);
 
     return {
-      id: Number(res.lastInsertRowid),
+      id: Number(inserted.id),
       roomCode: normalized,
       senderName: cleanSender,
       emoji,
@@ -342,21 +355,28 @@ export function createRoomStore(db) {
     };
   }
 
-  function getRecentReactions(code) {
+  async function getRecentReactions(code) {
     const normalized = normalizeRoomCode(code);
     if (!normalized) return [];
     const cutoff = Math.round(serverNowMs() - REACTION_TTL_MS);
-    return stmts
-      .getRecentReactions
-      .all(normalized, cutoff)
-      .reverse()
-      .map((r) => ({
-        id: Number(r.id),
-        senderName: r.sender_name,
-        emoji: r.emoji,
-        mediaTime: Number(r.media_time),
-        createdAt: Number(r.created_at),
-      }));
+    const { rows } = await pool.query(
+      `
+      SELECT id, sender_name, emoji, media_time, created_at
+      FROM reactions
+      WHERE room_code = $1
+        AND created_at >= $2
+      ORDER BY id DESC
+      LIMIT 20
+      `,
+      [normalized, cutoff]
+    );
+    return rows.reverse().map((r) => ({
+      id: Number(r.id),
+      senderName: r.sender_name,
+      emoji: r.emoji,
+      mediaTime: Number(r.media_time),
+      createdAt: Number(r.created_at),
+    }));
   }
 
   /**
@@ -364,26 +384,38 @@ export function createRoomStore(db) {
    * unused for longer than ROOM_TTL_MS (default 2 days), skipping any room with
    * currently connected clients.
    */
-  function pruneExpired(activeRoomCodes = new Set()) {
+  async function pruneExpired(activeRoomCodes = new Set()) {
     const now = Math.round(serverNowMs());
     const reactionCutoff = now - REACTION_TTL_MS;
     const roomCutoff = now - ROOM_TTL_MS;
+    const activeList = Array.from(activeRoomCodes);
 
-    const deletedReactions = Number(
-      stmts.deleteExpiredReactions.run(reactionCutoff).changes || 0
+    const reactionRes = await pool.query(
+      'DELETE FROM reactions WHERE created_at < $1',
+      [reactionCutoff]
     );
 
-    const expiredRooms = stmts.findExpiredRooms.all(roomCutoff);
-    let deletedRooms = 0;
-    for (const row of expiredRooms) {
-      if (activeRoomCodes.has(row.code)) {
-        stmts.touchRoom.run(now, row.code);
-        continue;
-      }
-      deletedRooms += Number(stmts.deleteRoom.run(row.code).changes || 0);
+    if (activeList.length > 0) {
+      await pool.query(
+        'UPDATE rooms SET updated_at = $1 WHERE updated_at < $2 AND code = ANY($3::text[])',
+        [now, roomCutoff, activeList]
+      );
     }
 
-    return { deletedRooms, deletedReactions };
+    const roomRes =
+      activeList.length > 0
+        ? await pool.query(
+            'DELETE FROM rooms WHERE updated_at < $1 AND NOT (code = ANY($2::text[]))',
+            [roomCutoff, activeList]
+          )
+        : await pool.query('DELETE FROM rooms WHERE updated_at < $1', [
+            roomCutoff,
+          ]);
+
+    return {
+      deletedRooms: roomRes.rowCount ?? 0,
+      deletedReactions: reactionRes.rowCount ?? 0,
+    };
   }
 
   return {
